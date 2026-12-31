@@ -1,6 +1,8 @@
 #pragma once
 
 #include "llama-mmap.h"
+#include "q4-window.h"
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -17,6 +19,7 @@ struct q4_sata {
     struct edge { int target; int confidence; };
     std::map<int, std::map<int, edge>> tree;
     std::map<int, std::vector<llama_memory_range>> index; // layer*256+expert
+    q4_window policy;
     int previous = -1;
     uint64_t window = 0;
     uint64_t suggested = 0, resident = 0, submitted = 0, dropped = 0, bytes = 0;
@@ -60,6 +63,21 @@ struct q4_sata {
             return -1;
         }
         int best = -1, score = -1;
+        if (policy.cap && ids.size() > 1) {
+            std::array<int,256> votes{};
+            for (int e : ids) {
+                auto it = node->second.find(e);
+                if (it != node->second.end()) {
+                    const int target = it->second.target;
+                    const int sum = (votes[target] += it->second.confidence);
+                    if (sum > score) {
+                        score = sum;
+                        best = target;
+                    }
+                }
+            }
+            return best;
+        }
         for (int e : ids) {
             auto it = node->second.find(e);
             if (it!=node->second.end() && it->second.confidence>score) {
@@ -100,11 +118,15 @@ struct q4_sata {
         }
         size_t n = 0;
         for (auto r : it->second) {
-            if (r.size>limit-n) {
+            if (r.size>(policy.cap ? 4*limit : limit)-n) {
                 ++dropped;
                 return;
             }
             n += r.size;
+        }
+        if (policy.cap && !policy.allow(layer*256+e, n)) {
+            ++dropped;
+            return;
         }
         std::unique_lock<std::mutex> lock(mutex,std::try_to_lock);
         if (bytes-window+n>4*limit || !lock || busy || stop || !worker.joinable() || !n) {
@@ -113,6 +135,9 @@ struct q4_sata {
         }
         pending = it->second;
         busy = true;
+        if (policy.cap) {
+            policy.accept(layer*256+e, n);
+        }
         bytes += n;
         ++submitted;
         ready.notify_one();

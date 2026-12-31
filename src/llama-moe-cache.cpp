@@ -1933,6 +1933,11 @@ struct llama_moe_cache::impl {
                 }
                 if (!hints->index.empty()) {
                     try {
+                        const char * opt = getenv("LLAMA_Q4_WINDOW_MIB");
+                        if (opt && *opt && strlen(opt)<=3 && strspn(opt,"0123456789")==strlen(opt) &&
+                                atoi(opt)<=256) {
+                            hints->policy.enable((int) layers.size(), atoi(opt)*q4_sata::limit);
+                        }
                         hints->start();
                         sata = std::move(hints);
                     } catch (const std::system_error &) {
@@ -2038,6 +2043,12 @@ struct llama_moe_cache::impl {
         }
         if (sata) {
             sata->finish();
+            const auto & p = sata->policy;
+            if (!p.seen.empty()) {
+                LLAMA_LOG_INFO("q4_window_v1 retreats=%llu demand=%llu bypass=%llu suppressed=%llu checked=%llu correct=%llu\n",
+                    (unsigned long long)p.retreats, (unsigned long long)p.total, (unsigned long long)p.bypass, (unsigned long long)p.suppressed,
+                    (unsigned long long)p.checked, (unsigned long long)p.correct);
+            }
             LLAMA_LOG_INFO("q4_sata_v1 suggested=%llu resident=%llu submitted=%llu dropped=%llu bytes=%llu issued=%llu\n",
                 (unsigned long long) sata->suggested, (unsigned long long) sata->resident,
                 (unsigned long long) sata->submitted, (unsigned long long) sata->dropped,
@@ -3005,7 +3016,24 @@ struct llama_moe_cache::impl {
 
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
-        const bool use_host_cache = !fills.empty() && prepare_host_cache(pil, g, fills);
+        auto * policy = sata && !sata->policy.seen.empty() && n_tokens == 1 && il == pil && g.host ?
+                &sata->policy : nullptr;
+        bool bypass = false;
+        if (policy) {
+            policy->begin(il, ids);
+            const auto & tier = host_tier(g);
+            if (policy->cap && !mirror && tier.n_host_slots > 0 && tier.host_lru.n_expert <= 256) {
+                bypass = policy->skip(il, fills, tier.host_lru.slot_map[il], tier.n_host_slots,
+                                      tier.host_lru.n_filled == tier.n_host_slots);
+            }
+        }
+        const bool use_host_cache = !fills.empty() && !bypass && prepare_host_cache(pil, g, fills);
+        if (policy) {
+            const size_t cold = use_host_cache ? std::count(host_miss.begin(), host_miss.end(), 1) : fills.size();
+            for (auto * w : l.experts) {
+                policy->charge(cold*w->nb[2]);
+            }
+        }
         const group & gt = host_tier(g);
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];

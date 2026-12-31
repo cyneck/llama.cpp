@@ -18,12 +18,23 @@ http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 clock = time.perf_counter
 
 
-def sha(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for block in iter(lambda: f.read(1 << 20), b''):
-            h.update(block)
-    return h.hexdigest()
+if __package__:
+    from .measure import Phases, digest, identity, sha
+else:
+    from measure import Phases, digest, identity, sha
+
+
+def summarize(result):
+    rows = [x for r in result['rounds'] if not r['warmup'] for x in r['rows']]
+    means = [x['tpot_ms'] for x in rows if x['tpot_ms'] is not None]
+    gaps = [g for x in rows for g in x['sse_gaps_ms']]
+    def p95(values):
+        return sorted(values)[math.ceil(.95*len(values))-1] if values else None
+    result.update(p95_method='nearest rank', request_count=len(rows),
+                  valid_tpot_count=len(means), client_sse_gap_count=len(gaps),
+                  request_mean_tpot_p95_ms=p95(means), tpot_p95_ms=p95(means),
+                  client_sse_gap_p95_ms=p95(gaps),
+                  client_token_gap_p95_ms=p95(gaps) if all(x['events']==64 for x in rows) else None)
 
 
 def post(url, body):
@@ -45,15 +56,18 @@ def stream(url, prompt, barrier):
             if event.get('error'):
                 raise ValueError(event)
             tokens = event.get('tokens', [])
-            stamps.extend([clock()] * len(tokens))
+            if tokens:
+                stamps.append(clock())
             ids.extend(tokens)
             if event.get('stop'):
                 end = event
     if len(ids) != 64 or not end or end.get('truncated'):
         raise ValueError(('incomplete/truncated', len(ids), end))
     dt = stamps[-1]-stamps[0]
-    return dict(ids=ids, ttft_ms=1000*(stamps[0]-start), tpot_ms=1000*dt/63,
-                decode_tps=63/dt, timings=end.get('timings'), cached=end.get('tokens_cached'))
+    return dict(ids=ids, ttft_ms=1000*(stamps[0]-start), events=len(stamps),
+                sse_gaps_ms=[1000*(b-a) for a,b in zip(stamps,stamps[1:])],
+                tpot_ms=1000*dt/63 if dt else None,
+                decode_tps=63/dt if dt else None, timings=end.get('timings'), cached=end.get('tokens_cached'))
 
 
 def observer(log):
@@ -127,6 +141,11 @@ def run(a, hashes, ctx, n):
     env.pop('LLAMA_Q4_SATA_PLAN',None)
     env.pop('LLAMA_Q4_SATA_STORE',None)
     store = getattr(a,'sata_store',None)
+    env.pop('LLAMA_Q4_WINDOW_MIB',None)
+    budget = getattr(a,'window_mib',None)
+    if budget is not None:
+        env['LLAMA_Q4_WINDOW_MIB'] = str(budget)
+        result['window_mib'] = budget
     if store:
         env['LLAMA_Q4_SATA_STORE'] = str(store.resolve())
         result['store_map_sha'] = sha(str(store)+'.map')
@@ -153,6 +172,7 @@ def run(a, hashes, ctx, n):
     log = folder/'server.log'
     win = os.name == 'nt'
     with log.open('wb') as f:
+        phases = Phases(result, getattr(a,'measurement','warm-cache'), a.model, store)
         proc = sp.Popen(cmd, stdout=f, stderr=f, env=env,
                         creationflags=sp.CREATE_NEW_PROCESS_GROUP if win else 0)
         watcher.start()
@@ -168,11 +188,13 @@ def run(a, hashes, ctx, n):
                 except OSError:
                     pass
                 time.sleep(.5)
+            phases.mark('startup')
             text = getattr(a,'prompt_text',' Explain how a cache handles repeated requests.')
             with post(url+'/tokenize',dict(content=text)) as r:
                 unit = json.load(r)['tokens']
             prompt = (unit*math.ceil(ctx/len(unit)))[:ctx-128]
             result['prompt_sha'] = hashlib.sha256(json.dumps(prompt).encode()).hexdigest()
+            phases.mark("tokenize")
             with concurrent.futures.ThreadPoolExecutor(n) as pool:
                 for i in range(a.rounds+1):
                     barrier = threading.Barrier(n)
@@ -181,9 +203,10 @@ def run(a, hashes, ctx, n):
                     rows = [j.result() for j in jobs]
                     result['rounds'].append(dict(warmup=i==0, rows=rows, start=t,
                                                  total_tps=n*64/(clock()-t), end=clock()))
-            tp = sorted(x['tpot_ms'] for r in result['rounds'][1:] for x in r['rows'])
-            result['tpot_p95_ms'] = tp[math.ceil(.95*len(tp))-1]
+                    phases.mark('warmup' if not i else f'round-{i}')
+            summarize(result)
         except Exception as exc:
+            phases.mark('failed')
             result['error'] = str(exc)
         finally:
             stop.set()
@@ -195,6 +218,11 @@ def run(a, hashes, ctx, n):
                 except sp.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+    phases.mark('shutdown')
+    if hasattr(a,'model_identity'):
+        result.update(model_identity=a.model_identity, digest_source='record' if a.model_digest else 'full')
+        if identity(a.model) != a.model_identity:
+            result['error'] = 'model changed during benchmark'
     result['exit'] = proc.returncode
     raw = log.read_text(errors='replace')
     if sata_mode:
@@ -203,10 +231,18 @@ def run(a, hashes, ctx, n):
             hits,resident,sent,dropped,size,issued = map(int,markers[0])
             result['sata'] = dict(suggested=hits,resident=resident,submitted=sent,dropped=dropped,
                                   hint_bytes=size,issued=issued)
-            if hits!=resident+sent+dropped or issued!=sent or not issued:
+            if hits!=resident+sent+dropped or issued!=sent or (not issued and budget is None):
                 result.setdefault('error','inactive or incomplete SATA hints')
         elif plan or markers:
             result.setdefault('error','missing or unexpected SATA report')
+        windows = re.findall(r'q4_window_v1 retreats=(\d+) demand=(\d+) bypass=(\d+) suppressed=(\d+) checked=(\d+) correct=(\d+)',raw)
+        if budget is not None and len(windows)==1:
+            retreats,d,b,s,k,c = map(int,windows[0])
+            result['window'] = dict(retreats=retreats,logical_demand_bytes=d,bypassed_experts=b,suppressed=s,checked=k,correct=c)
+            if c>k or k>result.get('sata',{}).get('submitted',0) or s>result.get('sata',{}).get('dropped',0):
+                result.setdefault('error','inconsistent window counters')
+        elif windows or budget:
+            result.setdefault('error','missing or unexpected window report')
         copies = re.findall(r'q4_store_v1 verified=(\d+) copied=(\d+)',raw)
         if store and len(copies)==1:
             verified,copied = map(int,copies[0])
@@ -260,8 +296,11 @@ if __name__ == '__main__':
     p.add_argument('server')
     p.add_argument('model')
     p.add_argument('out',type=Path)
+    p.add_argument('--measurement', choices=['warm-cache','device-io'], default='warm-cache')
+    p.add_argument('--model-digest', type=Path)
     p.add_argument('--compare',type=Path)
     p.add_argument('--sata',action='store_true')
+    p.add_argument('--window-mib',type=int)
     p.add_argument('--sata-plan',type=Path)
     p.add_argument('--sata-store',type=Path)
     p.add_argument('--host-mib',type=int,default=4096)
@@ -282,6 +321,8 @@ if __name__ == '__main__':
             p.error('empty prompt')
     if a.sata_store and (not a.sata or a.trace or not a.sata_store.is_file() or not Path(str(a.sata_store)+'.map').is_file() or a.host_mib<=0):
         p.error('need --sata with a store, its .map file and host cache, without trace')
+    if a.window_mib is not None and (not a.sata_plan or not 0<=a.window_mib<=256):
+        p.error('--window-mib requires --sata-plan and 0..256 MiB')
     if a.sata_plan and (not a.sata or a.trace or not a.sata_plan.is_file()):
         p.error('a valid --sata-plan requires --sata without --trace')
     if a.sata:
@@ -294,7 +335,14 @@ if __name__ == '__main__':
         p.error('--trace needs positive cache')
     if a.rounds<1 or a.mib<0 or not 0<=a.share<=1:
         p.error('invalid parameters')
-    hashes = dict(server=sha(a.server),model=sha(a.model))
+    if a.measurement == 'device-io' and not a.model_digest:
+        p.error('device-io requires --model-digest from measure.py')
+    try:
+        data = digest(a.model, a.model_digest)
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    a.model_identity = data['identity']
+    hashes = dict(server=sha(a.server),model=data['sha256'])
     a.out.mkdir(parents=True)
     for tool in (['nvidia-smi','-q'],[a.server,'--version']):
         try:
