@@ -1,4 +1,8 @@
 #include "llama-moe-cache.h"
+#include "q4-observe.h"
+#include "q4-cost.h"
+#include "q4-sata.h"
+#include "q4-store.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -1211,6 +1215,10 @@ struct llama_moe_cache::impl {
 
     int32_t n_expert_used;
 
+    std::unique_ptr<q4_store> mirror;
+    std::unique_ptr<q4_sata> sata;
+    q4_observer observer;
+    q4_cost cost = q4_cost::environment();
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
@@ -1846,6 +1854,97 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const char * replica = getenv("LLAMA_Q4_SATA_STORE");
+        if (replica && *replica && env_in_graph && strcmp(env_in_graph, "0")==0 && !no_alloc &&
+                !reader && !trace && devices.size()==1 && host_size>0) {
+            try {
+                const auto mappings = model.get_mappings();
+                auto candidate = std::make_unique<q4_store>();
+                if (mappings.size()==1 && candidate->load(replica,mappings[0].size)) {
+                    const auto base = (uintptr_t)mappings[0].addr;
+                    for (const auto & l : layers) {
+                        if (l.ig<0 || !groups[l.ig].host || !groups[l.ig].n_host_slots) {
+                            continue;
+                        }
+                        for (const auto * t : l.experts) {
+                            const auto addr = (uintptr_t)t->data;
+                            const auto len = ggml_nbytes(t);
+                            if (!addr || addr<base || len>mappings[0].size || addr-base>mappings[0].size-len ||
+                                    !ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t) ||
+                                    t->ne[3]!=1 || t->ne[2]<=0 || t->ne[2]>256 || t->nb[2]>len/(size_t)t->ne[2]) {
+                                continue;
+                            }
+                            for (int64_t e=0; e<t->ne[2]; ++e) {
+                                const size_t off = e*t->nb[2];
+                                if (!candidate->bind((const uint8_t *)t->data+off,addr-base+off,t->nb[2])) {
+                                    throw std::runtime_error("expert mirror mismatch");
+                                }
+                            }
+                        }
+                    }
+                    if (!candidate->verified.empty()) {
+                        mirror = std::move(candidate);
+                    }
+                }
+            } catch (const std::exception &) {
+                mirror.reset();
+            }
+        }
+        if (replica && *replica && !mirror && !no_alloc) {
+            LLAMA_LOG_WARN("q4_store: unavailable or invalid, using original weights\n");
+        }
+
+        const char * plan = getenv("LLAMA_Q4_SATA_PLAN");
+        if (plan && *plan && env_in_graph && strcmp(env_in_graph, "0")==0 && !no_alloc &&
+                !reader && !trace && devices.size()==1 && !groups.empty() && layers.size()<=512) {
+            auto hints = std::make_unique<q4_sata>();
+            const int ne = (int) groups.front().ref.front()->ne[2];
+            if (hints->load(plan, (int) layers.size(), ne)) {
+                const auto mappings = model.get_mappings();
+                for (const auto & branch : hints->tree) {
+                    const int next = branch.first+1;
+                    const auto & target = layers[next];
+                    if (target.ig<0 || target.experts.empty() || !groups[target.ig].host) {
+                        continue;
+                    }
+                    for (const auto & leaf : branch.second) {
+                        const int e = leaf.second.target;
+                        llama_memory_ranges ranges;
+                        for (const auto * t : target.experts) {
+                            const auto base = (uintptr_t) t->data;
+                            if (!base || t->ne[2]!=ne || t->ne[3]!=1 || pins.has(t) ||
+                                    !ggml_backend_buffer_is_host(t->buffer) || !ggml_is_contiguous(t)) {
+                                break;
+                            }
+                            const size_t len = ggml_nbytes(t);
+                            const bool mapped = std::any_of(mappings.begin(), mappings.end(), [&](const auto & m) {
+                                return base>=(uintptr_t)m.addr && len<=m.size && base-(uintptr_t)m.addr<=m.size-len;
+                            });
+                            if (!mapped || t->nb[2]>len/(size_t)ne) {
+                                break;
+                            }
+                            const auto * ptr = (const uint8_t *)t->data+e*t->nb[2];
+                            ranges.push_back({mirror ? mirror->resolve(ptr,t->nb[2]) : ptr,t->nb[2]});
+                        }
+                        if (ranges.size()==target.experts.size()) {
+                            hints->index.emplace(next*256+e,std::move(ranges));
+                        }
+                    }
+                }
+                if (!hints->index.empty()) {
+                    try {
+                        hints->start();
+                        sata = std::move(hints);
+                    } catch (const std::system_error &) {
+                        LLAMA_LOG_WARN("q4_sata: worker unavailable\n");
+                    }
+                }
+            }
+        }
+        if (plan && *plan && !sata && !no_alloc) {
+            LLAMA_LOG_WARN("q4_sata: disabled, check plan, mmap and lookup settings\n");
+        }
+
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
@@ -1934,6 +2033,16 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        if (mirror) {
+            LLAMA_LOG_INFO("q4_store_v1 verified=%zu copied=%llu\n", mirror->verified.size(), (unsigned long long)mirror->copied);
+        }
+        if (sata) {
+            sata->finish();
+            LLAMA_LOG_INFO("q4_sata_v1 suggested=%llu resident=%llu submitted=%llu dropped=%llu bytes=%llu issued=%llu\n",
+                (unsigned long long) sata->suggested, (unsigned long long) sata->resident,
+                (unsigned long long) sata->submitted, (unsigned long long) sata->dropped,
+                (unsigned long long) sata->bytes, (unsigned long long) sata->issued.load());
+        }
         // the device is done after the downloads, also with the calls of serve()
         for (group & g : groups) {
             download(g);
@@ -2463,6 +2572,7 @@ struct llama_moe_cache::impl {
         const size_t n_cpu = hp.n_cpu.exchange(0);
         stats_small.misses += n_cpu;
         stats_small.cpu    += n_cpu;
+        observer.downloaded(counts[0] - g.dev.counts[0], counts[1] - g.dev.counts[1], n_cpu, expert_bytes);
 
         g.dev.counts[0] = counts[0];
         g.dev.counts[1] = counts[1];
@@ -2874,7 +2984,8 @@ struct llama_moe_cache::impl {
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
-            return (size_t) (acc >> 16);
+            const size_t limit = (size_t) (acc >> 16);
+            return cost.upload && share_q ? cost.choose(n_miss, limit, n_tokens) : limit;
         };
         size_t n_hit = 0;
         if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
@@ -2910,7 +3021,13 @@ struct llama_moe_cache::impl {
                 // the misses of the host tier are read into its slots, with direct I/O when it is on, and uploaded from there
                 llama_moe_cache_for_each_host_fill_run(fills, host_miss, slots_host, gt.host_chunk_slots, true,
                         [&](const moe_cache_lru::fill & fill, int32_t host_slot, size_t n) {
-                    upload_model(backend, w, (size_t) fill.expert*expert_size, bank, (size_t) fill.slot*expert_size, n*expert_size, gt.host_slot(ip, host_slot));
+                    uint8_t * slot = gt.host_slot(ip, host_slot);
+                    const size_t off = (size_t) fill.expert*expert_size;
+                    if (mirror && mirror->copy(slot,(const uint8_t *)w->data+off,expert_size,n)) {
+                        ggml_backend_tensor_set_async(backend, bank, slot, (size_t) fill.slot*expert_size, n*expert_size);
+                    } else {
+                        upload_model(backend, w, off, bank, (size_t) fill.slot*expert_size, n*expert_size, slot);
+                    }
                     stats_host.reads++;
                     stats_host.bytes += n*expert_size;
                 });
@@ -2947,6 +3064,27 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+
+        if (sata && n_tokens==1 && il==pil && il+1<(int)layers.size()) {
+            const int next = il+1;
+            if (next<=sata->previous) {
+                sata->window = sata->bytes;
+            }
+            sata->previous = next;
+            const int e = sata->predict(il,ids);
+            if (e>=0 && sata->index.count(next*256+e) && layers[next].ig>=0) {
+                ++sata->suggested;
+                auto & ng = groups[layers[next].ig];
+                auto & tier = host_tier(ng);
+                const int * map = tier.n_host_slots>0 ? tier.host_lru.slot_map[next] : nullptr;
+                if (in_device_cache(next,e) || (map && map[e]>=0 && map[e]<tier.n_host_slots &&
+                        tier.host_valid[map[e]]==tier.host_valid_all())) {
+                    ++sata->resident;
+                } else {
+                    sata->submit(next,e);
+                }
+            }
+        }
 
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
@@ -3347,6 +3485,13 @@ struct llama_moe_cache::impl {
     }
 
     void log_stats() const {
+        if (cost.upload) {
+            LLAMA_LOG_INFO("q4_cost_v1 evaluated=%llu changed=%llu\n",
+                (unsigned long long) cost.evaluated, (unsigned long long) cost.changed);
+        }
+        observer.report(stats_small, stats_large, [](const char * path, size_t h, size_t m, size_t c, size_t b) {
+            LLAMA_LOG_INFO("q4_stats_v1 path=%s hits=%zu misses=%zu cpu=%zu bytes=%zu\n", path, h, m, c, b);
+        });
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {

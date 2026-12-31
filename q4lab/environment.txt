@@ -1,0 +1,14 @@
+43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100 2026-12-30 sycl: Fix alignment of bf16 in MAT_MUL m=1,k=1 oneDNN path (#36010)
+origin	https://github.com/ggml-org/llama.cpp (fetch)
+origin	DISABLED (push)
+Linux 6.18.64 x86_64
+Python 3.12.16
+git version 2.56.1
+g++ (Debian 14.2.0-19) 14.2.0
+nvcc nvidia-smi cmake unavailable
+
+P1 toolchain update
+Local wheel cmake==3.31.6 installed with python3 -m pip install --target ../tools cmake==3.31.6
+Executable ../tools/cmake/data/bin/cmake
+GNU Make, g++ 14.2.0, OpenMP 4.5, ggml 1.3.0, llama 1.2.0
+Debug -O0, CPU only, exact flags in P1.md
