@@ -1247,6 +1247,146 @@ static test_case borrow_case(size_t host_size = 0) {
     } };
 }
 
+static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t cpu[] = { nullptr };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices  = cpu;
+    mp.load_mtp = true;
+    llama_model_ptr model_cpu(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    if (!model_cpu || !model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    const std::string prof_path = "/tmp/llama_test_moe_profile.mcep";
+    std::remove(prof_path.c_str());
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 128;
+    cp.n_ubatch        = 32;
+    constexpr int n_prompt = 73; // two full ubatches and a short tail
+
+    llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu.get(), cp));
+    if (!ctx_cpu) {
+        err = "failed to create CPU reference context";
+        return TEST_FAIL;
+    }
+
+    cp.moe_cache_size    = 6144 * 1024;
+    cp.moe_cache_profile = prof_path.c_str();
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    // Session 1: decode tokens and persist expert heat profile on context destruction
+    {
+        llama_context_ptr ctx1(llama_init_from_model(model.get(), cp));
+        if (!ctx1) {
+            err = "failed to create MoE cache context 1";
+            return TEST_FAIL;
+        }
+        for (llama_context * cur : { ctx_cpu.get(), ctx1.get() }) {
+            common_batch batch(cur);
+            for (int i = 0; i < n_prompt; ++i) {
+                batch.add(i % n_vocab, i, 0, cur == ctx_cpu.get() || i == n_prompt - 1);
+            }
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode in session 1";
+                return TEST_FAIL;
+            }
+        }
+    }
+
+    // Verify saved MCEP header and non-zero heat entries
+    FILE * f = fopen(prof_path.c_str(), "rb");
+    if (!f) {
+        err = "profile file was not saved";
+        return TEST_FAIL;
+    }
+    char magic[4] = {};
+    uint32_t ver = 0, nl = 0, ne = 0;
+    const bool ok_hdr = fread(magic, 1, 4, f) == 4 && memcmp(magic, "MCEP", 4) == 0 &&
+        fread(&ver, sizeof(ver), 1, f) == 1 && ver == 1 &&
+        fread(&nl, sizeof(nl), 1, f) == 1 && nl == 6 &&
+        fread(&ne, sizeof(ne), 1, f) == 1 && ne == 64;
+    std::vector<float> heat((size_t) nl * ne);
+    const bool ok_data = ok_hdr && fread(heat.data(), sizeof(float), heat.size(), f) == heat.size();
+    fclose(f);
+    if (!ok_data || std::none_of(heat.begin(), heat.end(), [](float v) { return v > 0.0f; }) ||
+            heat[1*64 + 0] != 0.0f || heat[4*64 + 63] <= 0.0f) {
+        std::remove(prof_path.c_str());
+        err = "invalid or empty saved profile";
+        return TEST_FAIL;
+    }
+
+    // Reload the profile and compare against CPU inference.
+    {
+        llama_context_ptr ctx2(llama_init_from_model(model.get(), cp));
+        if (!ctx2) {
+            std::remove(prof_path.c_str());
+            err = "failed to create MoE cache context 2";
+            return TEST_FAIL;
+        }
+        common_batch batch(ctx2.get());
+        for (int i = 0; i < n_prompt; ++i) {
+            batch.add(i % n_vocab, i, 0, true);
+        }
+        if (llama_process(ctx2.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            std::remove(prof_path.c_str());
+            err = "failed to decode in session 2";
+            return TEST_FAIL;
+        }
+        auto compare = [&](int n_rows) {
+            double error = 0.0;
+            double norm  = 0.0;
+            for (int i = 0; i < n_rows; ++i) {
+                const float * out = llama_get_logits_ith(ctx2.get(), i);
+                const float * ref = llama_get_logits_ith(ctx_cpu.get(), i);
+                if (!out || !ref) {
+                    std::remove(prof_path.c_str());
+                    err = "missing logits in session 2";
+                    return TEST_FAIL;
+                }
+                for (int j = 0; j < n_vocab; ++j) {
+                    error += (out[j] - ref[j])*(out[j] - ref[j]);
+                    norm  += ref[j]*ref[j];
+                }
+            }
+            if (!(error/norm <= 1e-4)) {
+                std::remove(prof_path.c_str());
+                err = "session 2 logits NMSE " + std::to_string(error/norm);
+                return TEST_FAIL;
+            }
+            return TEST_OK;
+        };
+        if (compare(n_prompt) != TEST_OK) {
+            return TEST_FAIL;
+        }
+        for (llama_context * cur : { ctx_cpu.get(), ctx2.get() }) {
+            common_batch next(cur);
+            next.add(n_prompt % n_vocab, n_prompt, 0, true);
+            if (llama_process(cur, LLAMA_PROCESS_TYPE_DECODE, next.get())) {
+                err = "decode after prefill failed";
+                return TEST_FAIL;
+            }
+        }
+        if (compare(1) != TEST_OK) {
+            err = "after prefill: " + err;
+            return TEST_FAIL;
+        }
+    }
+
+    std::remove(prof_path.c_str());
+    return TEST_OK;
+}
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -1301,6 +1441,11 @@ int main(void) {
 
         auto tests = ops;
         const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            tests.push_back({ "profile warmup", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+                return test_profile_warmup(dev, err);
+            } });
+        }
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
             tests.push_back(borrow_case());

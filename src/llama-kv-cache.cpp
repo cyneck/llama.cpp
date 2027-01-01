@@ -3333,7 +3333,10 @@ bool llama_kv_cache_context::apply() {
         return true;
     }
 
-    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    // Later layers write to the same slots. Apply the sequence metadata only once.
+    if (!replay) {
+        kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    }
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 

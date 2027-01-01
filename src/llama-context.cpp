@@ -429,6 +429,7 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_host_size = params.moe_cache_host_size;
+    cparams.moe_cache_profile   = params.moe_cache_profile ? params.moe_cache_profile : "";
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -697,7 +698,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_host_size, cparams.moe_cache_profile);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -3259,8 +3260,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    auto * kv = moe_cache && n_tokens_all > cparams.n_ubatch ? dynamic_cast<llama_kv_cache_context *>(mctx.get()) : nullptr;
+    const auto & first = mctx->get_ubatch();
+    const char * env = kv ? getenv("LLAMA_MOE_LAYER_MAJOR") : nullptr;
+    const bool layered = env && atoi(env) == 1 && model.arch == LLM_ARCH_DEEPSEEK2 &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_seq_max == 1 && cparams.causal_attn &&
+            first.n_tokens < n_tokens_all && first.token && !first.is_mixed() && !first.has_embd() &&
+            !cparams.embeddings && !cparams.embeddings_nextn && !write_h_nextn && !layer_inp_dev &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) &&
+            sampling.samplers.empty() && cparams.act_type == GGML_TYPE_F32 && hparams.n_embd_inp() == hparams.n_embd &&
+            !hparams.f_embedding_scale && cparams.kv_offload_dir.empty() && !cparams.training;
+    std::vector<float> hidden;
+    if (layered) {
+        hidden.resize(size_t(n_tokens_all)*hparams.n_embd);
+        LLAMA_LOG_INFO("%s: layer-major prefill, %u tokens, %u layers\n", __func__, n_tokens_all, hparams.n_layer());
+    }
+    int layer = layered ? 0 : -1;
+    size_t offset = 0;
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        llama_ubatch slice;
+        if (layered) {
+            slice = mctx->get_ubatch();
+            slice.prefill_layer = layer;
+            if (layer > 0) {
+                slice.token = nullptr;
+                slice.embd = hidden.data() + offset;
+            }
+        }
+        const auto & ubatch = layered ? slice : mctx->get_ubatch();
 
         // count the outputs in this ubatch
         {
@@ -3292,7 +3319,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 const auto & seq_id = ubatch.seq_id[i][0];
 
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                pos_min[seq_id] = layered ? first.pos[0] : std::min(pos_min[seq_id], ubatch.pos[i]);
             }
 
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3317,6 +3344,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
+
+        if (layered && layer + 1 < (int) hparams.n_layer()) {
+            auto * out = res->get_embd();
+            const size_t count = size_t(ubatch.n_tokens)*hparams.n_embd;
+            GGML_ASSERT(out && out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_nelements(out) == (int64_t) count);
+            ggml_backend_sched_synchronize(res->get_sched());
+            ggml_backend_tensor_get(out, hidden.data() + offset, 0, count*sizeof(float));
+            offset += count;
+            if (!mctx->next()) {
+                GGML_ASSERT(offset == hidden.size());
+                kv->rewind_layers();
+                ++layer;
+                offset = 0;
+            }
+            continue;
+        }
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
@@ -3452,7 +3495,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
-    } while (mctx->next());
+        offset += size_t(ubatch.n_tokens)*hparams.n_embd;
+        if (!mctx->next()) {
+            break;
+        }
+    } while (true);
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -5534,6 +5581,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_host_size         =*/ 0,
+        /*.moe_cache_profile           =*/ nullptr,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,

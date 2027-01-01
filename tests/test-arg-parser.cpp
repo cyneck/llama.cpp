@@ -476,9 +476,10 @@ static void test(void) {
 
     {
         common_params moe_cache_params;
-        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "123"};
+        argv = {"binary_name", "-m", "model.gguf", "--moe-cache-mib", "64", "--moe-cache-host-mib", "123", "--moe-cache-profile", "experts.mcep"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), moe_cache_params, LLAMA_EXAMPLE_COMMON));
         assert(moe_cache_params.moe_cache_host_size == 123*1024*1024);
+        assert(moe_cache_params.moe_cache_profile == "experts.mcep");
 
         moe_cache_params = {};
         argv = {"binary_name", "-m", "model.gguf", "--moe-cache-host-mib", "123"};

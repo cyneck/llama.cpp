@@ -448,6 +448,8 @@ public:
     // llama_memory_context_i
     //
 
+    void rewind_layers() { i_cur = 0; replay = true; }
+
     bool next()  override;
     bool apply() override;
 
@@ -521,6 +523,7 @@ private:
     //
 
     // the index of the cur ubatch to process
+    bool replay = false;
     size_t i_cur = 0;
 
     slot_info_vec_t sinfos;

@@ -456,9 +456,11 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     auto * inp_attn_kv = !is_mla ? build_attn_inp_kv() : nullptr;
     auto * inp_attn_k  =  is_mla ? build_attn_inp_k()  : nullptr;
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const int first = ubatch.prefill_layer < 0 ? 0 : ubatch.prefill_layer;
+    const int end = ubatch.prefill_layer < 0 ? n_layer : first + 1;
+    ggml_tensor * inp_out_ids = end == n_layer ? build_inp_out_ids() : nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = first; il < end; ++il) {
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -680,6 +682,11 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
 
         // input for next layer
         inpL = cur;
+    }
+    if (end < n_layer) {
+        res->t_embd = inpL;
+        ggml_build_forward_expand(gf, inpL);
+        return;
     }
     cur = inpL;
 
