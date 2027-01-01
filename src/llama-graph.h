@@ -948,6 +948,7 @@ struct llm_graph_params {
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.prefill_layer == other.ubatch.prefill_layer &&
+            ubatch.score_tokens == other.ubatch.score_tokens &&
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
@@ -1087,6 +1088,7 @@ public:
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
+    ggml_tensor * t_scores      = nullptr;
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;

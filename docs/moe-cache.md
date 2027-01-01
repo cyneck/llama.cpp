@@ -87,3 +87,11 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 ### Metal shared buffers
 
 Metal can execute cache assignment, row fills, bookkeeping and CPU share callbacks on the host with shared buffers. The backend waits for preceding GPU work before accessing these buffers. This path does not use GPU kernels for cache management. Private buffers are unsupported.
+
+### Experimental token selection
+
+Set both `LLAMA_MOE_LAYER_MAJOR=1` and `LLAMA_MOE_TSP_KEEP=50` to target 50% retention in the first prompt batch. Values from 1 to 99 enable approximate inference. Leave the second variable unset for full propagation. Use this for single-turn prompts starting at position zero with only the final token requesting logits. The layer-major restrictions above apply.
+
+After layer 0, the last eight queries of each ubatch score earlier keys in that ubatch. The score sums softmax probabilities across queries and heads. The first token and the last eight tokens of each ubatch always remain, so actual retention can exceed the target. Later layers process the retained rows at their original positions. Removed KV slots are freed in every layer, including layer 0. The reserved KV buffer does not shrink.
+
+This changes model outputs. Avoid prefix reuse and prompt editing with this option. Check quality and throughput on your workload before relying on it.

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <random>
 #include <string>
@@ -1266,8 +1267,7 @@ static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err
         return TEST_FAIL;
     }
 
-    const std::string prof_path = "/tmp/llama_test_moe_profile.mcep";
-    std::remove(prof_path.c_str());
+    const auto prof_path = (std::filesystem::temp_directory_path() / ("llama-moe-" + std::to_string(std::random_device{}()) + ".mcep")).string();
 
     llama_context_params cp = llama_context_default_params();
     cp.n_threads       = 4;
@@ -1286,6 +1286,7 @@ static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err
     cp.moe_cache_profile = prof_path.c_str();
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
 
+    size_t prompt_state = 0;
     // Session 1: decode tokens and persist expert heat profile on context destruction
     {
         llama_context_ptr ctx1(llama_init_from_model(model.get(), cp));
@@ -1302,6 +1303,18 @@ static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err
                 err = "failed to decode in session 1";
                 return TEST_FAIL;
             }
+        }
+        prompt_state = llama_state_seq_get_size(ctx1.get(), 0);
+        auto finite = [&]() {
+            const float * logits = llama_get_logits_ith(ctx1.get(), -1);
+            return logits && std::all_of(logits, logits + n_vocab, [](float x) { return std::isfinite(x); });
+        };
+        common_batch next(ctx1.get());
+        next.add(n_prompt % n_vocab, n_prompt, 0, true);
+        if (!prompt_state || !finite() || llama_process(ctx1.get(), LLAMA_PROCESS_TYPE_DECODE, next.get()) ||
+                !finite() || llama_memory_seq_pos_max(llama_get_memory(ctx1.get()), 0) != n_prompt) {
+            err = "invalid last-token prefill or continuation";
+            return TEST_FAIL;
         }
     }
 
@@ -1342,6 +1355,12 @@ static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err
         if (llama_process(ctx2.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             std::remove(prof_path.c_str());
             err = "failed to decode in session 2";
+            return TEST_FAIL;
+        }
+        const char * tsp = getenv("LLAMA_MOE_TSP_KEEP");
+        const char * layered = getenv("LLAMA_MOE_LAYER_MAJOR");
+        if (tsp && atoi(tsp) == 50 && layered && atoi(layered) == 1 && prompt_state >= llama_state_seq_get_size(ctx2.get(), 0)) {
+            err = "sparse prefill did not reduce the serialized KV state";
             return TEST_FAIL;
         }
         auto compare = [&](int n_rows) {

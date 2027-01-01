@@ -246,6 +246,7 @@ public:
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+    void drop_prefill_cell(llama_seq_id seq, uint32_t idx);
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     //
@@ -448,6 +449,7 @@ public:
     // llama_memory_context_i
     //
 
+    size_t select_tokens(const std::vector<float> & scores, int keep, std::vector<float> & hidden, size_t width);
     void rewind_layers() { i_cur = 0; replay = true; }
 
     bool next()  override;

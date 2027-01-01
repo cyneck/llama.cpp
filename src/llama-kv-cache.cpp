@@ -3313,6 +3313,66 @@ llama_kv_cache_context::llama_kv_cache_context(
 
 llama_kv_cache_context::~llama_kv_cache_context() = default;
 
+void llama_kv_cache::drop_prefill_cell(llama_seq_id seq, uint32_t idx) {
+    const uint32_t stream = get_stream(seq);
+    if (v_cells[stream].seq_rm(idx, seq)) {
+        v_heads[stream] = std::min(v_heads[stream], idx);
+    }
+}
+
+size_t llama_kv_cache_context::select_tokens(const std::vector<float> & scores, int keep, std::vector<float> & hidden, size_t width) {
+    size_t src = 0;
+    size_t dst = 0;
+    for (size_t b = 0; b < ubatches.size(); ++b) {
+        auto & u = ubatches[b];
+        auto & slots = sinfos[b].idxs[0];
+        GGML_ASSERT(u.n_seqs_unq == 1 && u.n_pos == 1 && slots.size() == u.n_tokens);
+        const int prefix = (int) u.n_tokens - llama_ubatch::tsp_window;
+        std::vector<int> ranked;
+        for (int i = 1; i < prefix; ++i) {
+            if (!u.output[i]) {
+                ranked.push_back(i);
+            }
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+            return scores[src + a] > scores[src + b];
+        });
+        const size_t drop = std::min<size_t>(ranked.size(), size_t(u.n_tokens)*(100 - keep)/100);
+        std::vector<bool> discard(u.n_tokens, false);
+        for (size_t i = 0; i < drop; ++i) {
+            discard[ranked[ranked.size() - 1 - i]] = true;
+        }
+
+        // Preserve absolute positions and the KV slots of retained rows across all later layers.
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < u.n_tokens; ++i, ++src) {
+            if (discard[i]) {
+                kv->drop_prefill_cell(u.seq_id[i][0], slots[i]);
+                continue;
+            }
+            if (dst != src) {
+                memcpy(hidden.data() + dst*width, hidden.data() + src*width, width*sizeof(float));
+            }
+            slots[n] = slots[i];
+            u.pos[n] = u.pos[i];
+            u.token[n] = u.token[i];
+            u.output[n] = u.output[i];
+            u.data->batch_idxs[n] = u.data->batch_idxs[i];
+            ++dst;
+            ++n;
+        }
+        slots.resize(n);
+        u.n_tokens = n;
+        if (u.equal_seqs()) {
+            u.n_seq_tokens = n;
+        } else {
+            u.n_seqs = n;
+        }
+    }
+    hidden.resize(dst*width);
+    return dst;
+}
+
 bool llama_kv_cache_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 

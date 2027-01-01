@@ -3275,6 +3275,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         hidden.resize(size_t(n_tokens_all)*hparams.n_embd);
         LLAMA_LOG_INFO("%s: layer-major prefill, %u tokens, %u layers\n", __func__, n_tokens_all, hparams.n_layer());
     }
+    const char * tsp = layered ? getenv("LLAMA_MOE_TSP_KEEP") : nullptr;
+    const int keep = tsp ? atoi(tsp) : 100;
+    std::vector<float> scores;
+    if (keep > 0 && keep < 100 && n_outputs_all == 1 && first.pos[0] == 0 && !first.attn_scope &&
+            hparams.n_layer() > 1 && !cparams.ctx_other && !balloc->has_spans()) {
+        scores.resize(n_tokens_all);
+    }
     int layer = layered ? 0 : -1;
     size_t offset = 0;
     do {
@@ -3282,6 +3289,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (layered) {
             slice = mctx->get_ubatch();
             slice.prefill_layer = layer;
+            slice.score_tokens = !scores.empty() && layer == 0 && slice.n_tokens > llama_ubatch::tsp_window + 1;
             if (layer > 0) {
                 slice.token = nullptr;
                 slice.embd = hidden.data() + offset;
@@ -3350,10 +3358,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const size_t count = size_t(ubatch.n_tokens)*hparams.n_embd;
             GGML_ASSERT(out && out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_nelements(out) == (int64_t) count);
             ggml_backend_sched_synchronize(res->get_sched());
+            if (slice.score_tokens) {
+                const size_t bytes = (slice.n_tokens - llama_ubatch::tsp_window)*sizeof(float);
+                GGML_ASSERT(res->t_scores && ggml_nbytes(res->t_scores) == bytes);
+                ggml_backend_tensor_get(res->t_scores, scores.data() + offset/hparams.n_embd, 0, bytes);
+            }
             ggml_backend_tensor_get(out, hidden.data() + offset, 0, count*sizeof(float));
             offset += count;
             if (!mctx->next()) {
                 GGML_ASSERT(offset == hidden.size());
+                if (layer == 0 && !scores.empty() && ubatch.output[ubatch.n_tokens - 1] &&
+                        std::all_of(scores.begin(), scores.end(), [](float x) { return std::isfinite(x); })) {
+                    const size_t retained = kv->select_tokens(scores, keep, hidden, hparams.n_embd);
+                    LLAMA_LOG_INFO("%s: TSP retained %zu of %u tokens after layer 0\n", __func__, retained, n_tokens_all);
+                }
                 kv->rewind_layers();
                 ++layer;
                 offset = 0;
