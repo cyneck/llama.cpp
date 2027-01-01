@@ -121,9 +121,11 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const int first = ubatch.prefill_layer < 0 ? 0 : ubatch.prefill_layer;
+    const int end = ubatch.prefill_layer < 0 ? n_layer : first + 1;
+    ggml_tensor * inp_out_ids = end == n_layer ? build_inp_out_ids() : nullptr;
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = first; il < end; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -154,6 +156,7 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
                 cb(Qcur, "Qcur_normed", il);
                 cb(Kcur, "Kcur_normed", il);
             }
+            build_token_scores(Qcur, Kcur, kq_scale);
             cur = build_attn(inp_attn,
                     model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
@@ -209,6 +212,11 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
 
         // input for next layer
         inpL = cur;
+    }
+    if (end < n_layer) {
+        res->t_embd = inpL;
+        ggml_build_forward_expand(gf, inpL);
+        return;
     }
     cur = inpL;
 

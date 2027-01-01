@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -104,3 +105,22 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
         np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), dequantize(expected, qtype))
         if qtype == GGMLQuantizationType.PTQ1_0:
             np.testing.assert_array_equal(dequantize(reader.tensors[0].data, qtype), data)
+
+
+def test_moe_layout(tmp_path):
+    source = tmp_path / "source.gguf"
+    target = tmp_path / "packed.gguf"
+    names = ["blk.10.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight", "token_embd.weight",
+             "blk.10.ffn_down_exps.weight", "blk.2.ffn_up_exps.weight"]
+    writer = GGUFWriter(source, "qwen3moe")
+    for i, name in enumerate(names):
+        writer.add_tensor(name, np.full((4, 8, 16), i, dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    subprocess.run([sys.executable, "-m", "gguf.scripts.gguf_new_metadata", str(source), str(target), "--moe-layout"], check=True)
+    before = GGUFReader(source).tensors
+    after = GGUFReader(target).tensors
+    assert [t.name for t in after] == [names[i] for i in (2, 1, 4, 0, 3)]
+    assert {t.name: t.data.tobytes() for t in before} == {t.name: t.data.tobytes() for t in after}

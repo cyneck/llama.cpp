@@ -390,7 +390,9 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_test(test-moe-cache-ops NAME test-moe-cache-tsp)
-set_tests_properties(test-moe-cache-tsp PROPERTIES ENVIRONMENT "LLAMA_MOE_LAYER_MAJOR=1;LLAMA_MOE_TSP_KEEP=50")
+set_tests_properties(test-moe-cache-tsp PROPERTIES ENVIRONMENT "LLAMA_MOE_LAYER_MAJOR=1;LLAMA_MOE_TSP_KEEP=50;LLAMA_MOE_KV_PACK=1;LLAMA_MOE_PREFILL_DEVICE=1")
+llama_test(test-moe-cache-ops NAME test-moe-cache-adaptive)
+set_tests_properties(test-moe-cache-adaptive PROPERTIES ENVIRONMENT "LLAMA_MOE_LAYER_MAJOR=1;LLAMA_MOE_ADAPTIVE=1;LLAMA_MOE_PREFETCH=2")
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

@@ -246,6 +246,7 @@ public:
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+    void pack_prefill(slot_info_vec_t & slots, llama_seq_id seq);
     void drop_prefill_cell(llama_seq_id seq, uint32_t idx);
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -457,6 +458,8 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    const std::vector<llama_ubatch> & prefill_batches() const { return ubatches; }
+    size_t prefill_index() const { return i_cur; }
 
     //
     // llama_kv_cache_context specific API

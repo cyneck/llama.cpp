@@ -836,6 +836,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 //
 
 struct ggml_metal_encoder {
+    id<MTLCommandBuffer> cmd;
     id<MTLComputeCommandEncoder> obj;
 };
 
@@ -844,6 +845,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
+    res->cmd = cmd_buf;
     if (concurrent) {
         res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
     } else {
@@ -853,6 +855,20 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
     [res->obj retain];
 
     return res;
+}
+
+void ggml_metal_encoder_set_host(ggml_metal_encoder_t encoder, const void * ptr, size_t size, int idx) {
+    const size_t page = NSPageSize();
+    const size_t offset = (uintptr_t) ptr % page;
+    id<MTLBuffer> buffer = [encoder->obj.device newBufferWithBytesNoCopy:(uint8_t *) ptr - offset
+                length:GGML_PAD(size + offset, page) options:MTLResourceStorageModeShared deallocator:nil];
+    GGML_ASSERT(buffer);
+    [encoder->obj setBuffer:buffer offset:offset atIndex:idx];
+    // Graph command buffers use unretained references.
+    [encoder->cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        GGML_UNUSED(cb);
+        [buffer release];
+    }];
 }
 
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder) {

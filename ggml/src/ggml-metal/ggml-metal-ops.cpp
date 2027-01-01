@@ -184,6 +184,54 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
+static void encode_cache(ggml_metal_op_t ctx, ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    const bool fill = !strcmp(id, "ggml_internal_cache_fill");
+    const bool assign = !strcmp(id, "ggml_internal_cache_assign");
+    const char * name = fill ? "kernel_cache_fill" : assign ? "kernel_cache_assign" : "kernel_cache_book";
+    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+    if (!pipeline.pipeline) {
+        pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    }
+    auto enc = ctx->enc;
+    ggml_metal_op_concurrency_reset(ctx);
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    auto bind = [&](int i, ggml_tensor * t) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(t), i);
+    };
+    const auto * p = op->op_params + GGML_INTERNAL_OP_PARAMS;
+    auto & s = op->src;
+    if (fill) {
+        const size_t bytes = s[1]->nb[p[2]];
+        uint32_t args[] = { (uint32_t) op->ne[0], (uint32_t) (bytes/4), (uint32_t) p[3], (uint32_t) s[1]->ne[p[2]] };
+        ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 0);
+        bind(1, s[0]);
+        bind(2, s[1]);
+        const void * ptr;
+        memcpy(&ptr, p, sizeof(ptr));
+        ggml_metal_encoder_set_host(enc, ptr, bytes*p[3], 3);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 128, args[0], 1, 128, 1, 1);
+    } else {
+        auto * heat = s[assign ? 3 : 2];
+        int args[] = { p[0], p[1], p[2], (int) heat->ne[0], assign ? (int) op->ne[0] : (int) heat->ne[1],
+            (int) ggml_nelements(s[assign ? 6 : 5]) - p[2], (int) ggml_nrows(s[0]) };
+        ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 0);
+        if (assign) {
+            for (int i = 0; i < 7; ++i) {
+                bind(i + 1, s[i]);
+            }
+            bind(8, op);
+        } else {
+            bind(1, s[0]);
+            for (int i = 2; i <= 5; ++i) {
+                bind(i, s[i]);
+            }
+        }
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, assign ? 128 : 1, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+}
+
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     struct ggml_tensor * node = ctx->node(idx);
 
@@ -208,6 +256,13 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         default:
             {
             } break;
+    }
+
+    if (node->op == GGML_OP_CUSTOM) {
+        if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
+            encode_cache(ctx, node);
+        }
+        return 1;
     }
 
     if (!ggml_metal_device_supports_op(ctx->dev, node)) {

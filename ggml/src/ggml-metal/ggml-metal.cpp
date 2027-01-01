@@ -643,6 +643,9 @@ static enum ggml_status ggml_backend_metal_graph_compute(ggml_backend_t backend,
         if (!metal_cache_supports(node)) {
             return GGML_STATUS_FAILED;
         }
+        if (metal_cache_native(node)) {
+            continue;
+        }
         if (start < i) {
             const auto status = run(start, i);
             if (status != GGML_STATUS_SUCCESS) {
@@ -863,6 +866,9 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
     ggml_metal_buffer_t res = ggml_metal_buffer_map(ctx_dev, ptr, size, max_tensor_size);
+    if (!res) {
+        return nullptr;
+    }
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
 

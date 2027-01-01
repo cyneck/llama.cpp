@@ -56,6 +56,22 @@ static bool metal_cache_supports(const ggml_tensor * op) {
             (!s[7] || (s[7]->type == GGML_TYPE_I32 && ggml_nelements(s[7]) == heat->ne[1] && p[4] >= 0 && p[4] <= 64))));
 }
 
+static bool metal_cache_native(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    if (!strcmp(id, "ggml_internal_cache_assign")) {
+        return !op->src[7] && op->src[1]->ne[0] <= 1024;
+    }
+    if (!strcmp(id, "ggml_internal_cache_book")) {
+        return true;
+    }
+    if (!strcmp(id, "ggml_internal_cache_fill")) {
+        const auto * p = op->op_params + GGML_INTERNAL_OP_PARAMS;
+        const size_t bytes = op->src[1]->nb[p[2]];
+        return p[3] > 0 && bytes % 4 == 0 && bytes <= (1ull << 30)/p[3] && !(p[0] & 3);
+    }
+    return false;
+}
+
 static void metal_cache_compute(ggml_tensor * op) {
     const char * id = ggml_internal_op_id(op);
     auto & s = op->src;

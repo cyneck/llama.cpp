@@ -3016,6 +3016,52 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// Layer outputs stay on the same queue as their consumers. Each ubatch reuses its own rows.
+struct llama_prefill_storage {
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buf;
+    ggml_backend_t backend = nullptr;
+    std::vector<ggml_tensor *> rows;
+
+    void init(const llama_model & model, const llama_kv_cache_context & kv, ggml_backend_t target) {
+        if (!target) {
+            return;
+        }
+        auto * dev = ggml_backend_get_device(target);
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (model.dev_layer(il) != dev) {
+                return;
+            }
+        }
+
+        const auto & batches = kv.prefill_batches();
+        ctx.reset(ggml_init({ batches.size()*ggml_tensor_overhead(), nullptr, true }));
+        if (!ctx) {
+            return;
+        }
+        for (const auto & batch : batches) {
+            rows.push_back(ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, model.hparams.n_embd, batch.n_tokens));
+        }
+        auto * type = ggml_backend_dev_buffer_type(dev);
+        size_t available, total;
+        ggml_backend_dev_memory(dev, &available, &total);
+        if (ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), type) > available/2) {
+            return;
+        }
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), type));
+        if (buf) {
+            backend = target;
+            LLAMA_LOG_INFO("%s: device prefill buffer on %s\n", __func__, ggml_backend_dev_name(dev));
+        }
+    }
+
+    ~llama_prefill_storage() {
+        if (backend) {
+            ggml_backend_synchronize(backend);
+        }
+    }
+};
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3161,6 +3207,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     embd_batch_idxs.clear();
 
     sched_reserve();
+    if (moe_cache) {
+        moe_cache->rebalance();
+    }
 
     bool did_optimize = false;
 
@@ -3263,16 +3312,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     auto * kv = moe_cache && n_tokens_all > cparams.n_ubatch ? dynamic_cast<llama_kv_cache_context *>(mctx.get()) : nullptr;
     const auto & first = mctx->get_ubatch();
     const char * env = kv ? getenv("LLAMA_MOE_LAYER_MAJOR") : nullptr;
-    const bool layered = env && atoi(env) == 1 && model.arch == LLM_ARCH_DEEPSEEK2 &&
+    const bool layer_arch = model.arch == LLM_ARCH_DEEPSEEK2 || model.arch == LLM_ARCH_QWEN3MOE ||
+            (model.arch == LLM_ARCH_LLAMA && hparams.n_expert > 0);
+    const bool layered = env && atoi(env) == 1 && layer_arch && !has_embd_row && !has_state_row &&
+            std::all_of(kv->prefill_batches().begin(), kv->prefill_batches().end(), [](const llama_ubatch & u) {
+                return u.token && !u.is_mixed() && !u.has_embd() && !u.attn_scope && u.n_pos == 1 && u.n_seqs_unq == 1;
+            }) &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_seq_max == 1 && cparams.causal_attn &&
-            first.n_tokens < n_tokens_all && first.token && !first.is_mixed() && !first.has_embd() &&
+            first.n_tokens < n_tokens_all &&
             !cparams.embeddings && !cparams.embeddings_nextn && !write_h_nextn && !layer_inp_dev &&
             std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) &&
             sampling.samplers.empty() && cparams.act_type == GGML_TYPE_F32 && hparams.n_embd_inp() == hparams.n_embd &&
             !hparams.f_embedding_scale && cparams.kv_offload_dir.empty() && !cparams.training;
     std::vector<float> hidden;
     if (layered) {
-        hidden.resize(size_t(n_tokens_all)*hparams.n_embd);
         LLAMA_LOG_INFO("%s: layer-major prefill, %u tokens, %u layers\n", __func__, n_tokens_all, hparams.n_layer());
     }
     const char * tsp = layered ? getenv("LLAMA_MOE_TSP_KEEP") : nullptr;
@@ -3281,6 +3334,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (keep > 0 && keep < 100 && n_outputs_all == 1 && first.pos[0] == 0 && !first.attn_scope &&
             hparams.n_layer() > 1 && !cparams.ctx_other && !balloc->has_spans()) {
         scores.resize(n_tokens_all);
+    }
+    llama_prefill_storage storage;
+    const char * device_prefill = layered ? getenv("LLAMA_MOE_PREFILL_DEVICE") : nullptr;
+    if (device_prefill && atoi(device_prefill) == 1 && scores.empty() && !cparams.embeddings_input_dev) {
+        const auto dev = model.dev_layer(0);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            storage.init(model, *kv, backend_from_dev(dev));
+        }
+    }
+    if (layered && !storage.backend) {
+        hidden.resize(size_t(n_tokens_all)*hparams.n_embd);
     }
     int layer = layered ? 0 : -1;
     size_t offset = 0;
@@ -3292,7 +3356,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             slice.score_tokens = !scores.empty() && layer == 0 && slice.n_tokens > llama_ubatch::tsp_window + 1;
             if (layer > 0) {
                 slice.token = nullptr;
-                slice.embd = hidden.data() + offset;
+                if (storage.backend) {
+                    slice.prefill_backend = storage.backend;
+                    slice.prefill_src = storage.rows[kv->prefill_index()];
+                } else {
+                    slice.embd = hidden.data() + offset;
+                }
             }
         }
         const auto & ubatch = layered ? slice : mctx->get_ubatch();
@@ -3357,16 +3426,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             auto * out = res->get_embd();
             const size_t count = size_t(ubatch.n_tokens)*hparams.n_embd;
             GGML_ASSERT(out && out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_nelements(out) == (int64_t) count);
-            ggml_backend_sched_synchronize(res->get_sched());
+            if (storage.backend) {
+                auto * row = storage.rows[kv->prefill_index()];
+                auto * backend = ggml_backend_sched_get_tensor_backend(res->get_sched(), out);
+                ggml_backend_tensor_copy_async(backend, storage.backend, out, row);
+            } else {
+                ggml_backend_sched_synchronize(res->get_sched());
+            }
             if (slice.score_tokens) {
                 const size_t bytes = (slice.n_tokens - llama_ubatch::tsp_window)*sizeof(float);
                 GGML_ASSERT(res->t_scores && ggml_nbytes(res->t_scores) == bytes);
                 ggml_backend_tensor_get(res->t_scores, scores.data() + offset/hparams.n_embd, 0, bytes);
             }
-            ggml_backend_tensor_get(out, hidden.data() + offset, 0, count*sizeof(float));
+            if (!storage.backend) {
+                ggml_backend_tensor_get(out, hidden.data() + offset, 0, count*sizeof(float));
+            }
             offset += count;
             if (!mctx->next()) {
-                GGML_ASSERT(offset == hidden.size());
+                GGML_ASSERT(offset == (storage.backend ? size_t(n_tokens_all)*hparams.n_embd : hidden.size()));
                 if (layer == 0 && !scores.empty() && ubatch.output[ubatch.n_tokens - 1] &&
                         std::all_of(scores.begin(), scores.end(), [](float x) { return std::isfinite(x); })) {
                     const size_t retained = kv->select_tokens(scores, keep, hidden, hparams.n_embd);

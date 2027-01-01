@@ -592,3 +592,146 @@ kernel void kernel_moe_reduce_f32(
     }
     dst[token * args.ne00 + col] = sum;
 }
+
+// Cache state uses four slot arrays, two class lists, a fill count and a transaction log.
+struct cache_lists {
+    device int * key;
+    device int * prev;
+    device int * next;
+    device int * cls;
+    device int * head;
+    device int * tail;
+    device int * journal;
+
+    cache_lists(device int * state, int slots, int classes) {
+        key = state;
+        prev = key + slots;
+        next = prev + slots;
+        cls = next + slots;
+        head = cls + slots;
+        tail = head + classes;
+        journal = tail + classes + 1;
+    }
+
+    void promote(int v, float heat, device const float * thresholds, int classes) {
+        int c = 0;
+        while (c + 1 < classes && heat >= thresholds[c + 1]) {
+            ++c;
+        }
+        if (prev[v] < 0) head[cls[v]] = next[v]; else next[prev[v]] = next[v];
+        if (next[v] < 0) tail[cls[v]] = prev[v]; else prev[next[v]] = prev[v];
+        prev[v] = tail[c];
+        next[v] = -1;
+        if (tail[c] < 0) head[c] = v; else next[tail[c]] = v;
+        tail[c] = v;
+        cls[v] = c;
+    }
+};
+
+kernel void kernel_cache_assign(
+        constant int * p, device const int * ids, device int * map, device int * state,
+        device float * heat, device long * last, device const long * ticks, device const float * decay,
+        device int * out, uint tid [[thread_index_in_threadgroup]]) {
+    const int il = p[0], classes = p[2], experts = p[3], n = p[4], limit = p[5], base = il*experts;
+    threadgroup atomic_int first[1024];
+    for (int e = tid; e < experts; e += 128) {
+        atomic_store_explicit(first + e, n, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < n; i += 128) {
+        atomic_fetch_min_explicit(first + ids[i], i, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) {
+        return;
+    }
+    cache_lists lists(state, p[1], classes);
+    device int * log = lists.journal;
+    int hits = 0, misses = 0;
+    for (int i = 0; i < n; ++i) {
+        const int e = ids[i], v = map[base + e];
+        out[n + i] = -1;
+        out[2*n + i] = v;
+        if (v >= 0 && atomic_load_explicit(first + e, memory_order_relaxed) == i) {
+            log[3 + hits*2] = e;
+            log[4 + hits*2] = v;
+            ++hits;
+        }
+    }
+    for (int e = 0; e < experts; ++e) {
+        const int i = atomic_load_explicit(first + e, memory_order_relaxed);
+        const int k = base + e;
+        if (i == n || map[k] >= 0) {
+            continue;
+        }
+        int victim = -1;
+        long best = -1;
+        for (int c = 0; c < classes; ++c) {
+            int v = lists.head[c];
+            while (v >= 0 && state[v] >= base && state[v] < base + experts &&
+                    atomic_load_explicit(first + (state[v] - base), memory_order_relaxed) < n) {
+                v = lists.next[v];
+            }
+            if (v < 0) continue;
+            const int old = state[v];
+            if (old < 0) {
+                victim = v;
+                break;
+            }
+            const long score = (ticks[old/experts] - last[old]) << (classes - 1 - c);
+            if (score > best) {
+                best = score;
+                victim = v;
+            }
+        }
+        if (state[victim] < 0) ++log[-1]; else map[state[victim]] = -1;
+        const long age = ticks[il] - last[k];
+        heat[k] = fma(heat[k], age < limit ? decay[age] : 0.0f, 1.0f);
+        last[k] = ticks[il];
+        state[victim] = k;
+        map[k] = victim;
+        lists.promote(victim, heat[k], decay + limit, classes);
+        log[3 + 2*(hits + misses)] = e;
+        log[4 + 2*(hits + misses)] = victim;
+        ++misses;
+        out[n + i] = e;
+    }
+    for (int i = 0; i < n; ++i) {
+        out[i] = map[base + ids[i]];
+        out[3*n + i] = out[2*n + i] < 0 ? out[i] : -1;
+    }
+    log[0] = hits;
+    log[1] = misses;
+    log[2] = p[6];
+}
+
+kernel void kernel_cache_book(
+        constant int * p, device int * state, device float * heat, device long * last,
+        device long * ticks, device const float * decay) {
+    cache_lists lists(state, p[1], p[2]);
+    device int * log = lists.journal;
+    for (int i = 0; i < log[0] + log[1]; ++i) {
+        const int k = p[0]*p[3] + log[3 + 2*i];
+        if (i < log[0]) {
+            const long age = ticks[p[0]] - last[k];
+            heat[k] = fma(heat[k], age < p[5] ? decay[age] : 0.0f, 1.0f);
+            last[k] = ticks[p[0]];
+        }
+        lists.promote(log[4 + 2*i], heat[k], decay + p[5], p[2]);
+    }
+    ticks[p[0]] += log[2];
+    ticks[p[4]] += log[0];
+    ticks[p[4] + 1] += log[1];
+    log[0] = log[1] = log[2] = 0;
+}
+
+kernel void kernel_cache_fill(
+        constant uint * p, device const int * rows, device uint * bank, device const uint * src,
+        uint2 pos [[thread_position_in_grid]]) {
+    const int e = rows[p[0] + pos.y];
+    if (e >= 0 && uint(e) < p[2] && uint(rows[pos.y]) < p[3]) {
+        for (uint i = pos.x; i < p[1]; i += 16384) {
+            bank[ulong(rows[pos.y])*p[1] + i] = src[ulong(e)*p[1] + i];
+        }
+    }
+}

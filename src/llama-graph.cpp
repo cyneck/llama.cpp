@@ -148,7 +148,11 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
     if (ubatch->has_embd() && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
-        ubatch->set_input_embd(embd);
+        if (ubatch->prefill_src) {
+            ggml_backend_tensor_copy_async(ubatch->prefill_backend, ubatch->prefill_backend, ubatch->prefill_src, embd);
+        } else {
+            ubatch->set_input_embd(embd);
+        }
     }
 
     if (ubatch->is_mixed() && embd) {
@@ -2081,7 +2085,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+        ggml_mul_mat_id_ext(ctx0, moe_cache ? moe_cache->direct_weight(ctx0, w, il) : w, cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
             x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT,  il) : x_s) : nullptr);
@@ -2952,6 +2956,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
+void llm_graph_context::build_token_scores(ggml_tensor * q, ggml_tensor * k, float kq_scale) const {
+    if (!ubatch.score_tokens) {
+        return;
+    }
+    // All keys before the observation window are visible to every query in it.
+    const int window = llama_ubatch::tsp_window;
+    const int prefix = n_tokens - window;
+    q = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], window, q->nb[1], q->nb[2], prefix*q->nb[2]);
+    k = ggml_view_3d(ctx0, k, k->ne[0], k->ne[1], prefix, k->nb[1], k->nb[2], 0);
+    auto * scores = ggml_mul_mat(ctx0, ggml_permute(ctx0, k, 0, 2, 1, 3), ggml_permute(ctx0, q, 0, 2, 1, 3));
+    scores = ggml_soft_max(ctx0, ggml_scale(ctx0, scores, kq_scale));
+    scores = ggml_reshape_2d(ctx0, scores, prefix, window*q->ne[1]);
+    res->t_scores = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, scores)));
+    ggml_set_output(res->t_scores);
+    ggml_build_forward_expand(gf, res->t_scores);
+}
+
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
@@ -2966,8 +2987,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
 
-    ggml_backend_t backend_embd = nullptr;
-    if (cparams.embeddings_input_dev && model.hparams.n_layer() > 0) {
+    ggml_backend_t backend_embd = ubatch.prefill_backend;
+    if (!backend_embd && cparams.embeddings_input_dev && model.hparams.n_layer() > 0) {
         const auto dev = model.dev_layer(0);
         for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
             auto * backend = ggml_backend_sched_get_backend(sched, i);

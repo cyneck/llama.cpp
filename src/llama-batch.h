@@ -36,7 +36,7 @@ struct llama_ubatch {
     }
 
     bool has_embd() const {
-        return embd || (data && data->embd_tensor);
+        return prefill_src || embd || (data && data->embd_tensor);
     }
 
     void set_input_embd(ggml_tensor * dst) const;
@@ -97,6 +97,8 @@ struct llama_ubatch {
     std::shared_ptr<data_t> data;
     int32_t prefill_layer = -1;
     bool score_tokens = false;
+    ggml_backend_t prefill_backend = nullptr;
+    ggml_tensor * prefill_src = nullptr;
     static constexpr int tsp_window = 8;
 };
 

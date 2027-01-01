@@ -12,9 +12,9 @@ The experts can also be in a CPU buffer that is not host memory, for example a b
 | `--moe-cache-profile PATH` | load expert heat at startup and save it when the context is freed. Use a separate file for each model and writer. |
 | `--moe-cache-fit` | pick the arguments that are not given, see [Picking the arguments](#picking-the-arguments) |
 
-Set `LLAMA_MOE_LAYER_MAJOR=1` to try experimental layer-major prefill with the MoE cache on DeepSeek2. Use a single sequence, F32 activations and a token batch larger than the physical ubatch. The default schedule remains active for unsupported configurations and single-ubatch requests.
+Set `LLAMA_MOE_LAYER_MAJOR=1` to try experimental layer-major prefill with the MoE cache on DeepSeek2, Qwen3 MoE and Llama MoE (including Mixtral). Hybrid architectures with recurrent or indexer state use the original schedule. Use a single sequence, F32 activations and a token batch larger than the physical ubatch. The default schedule remains active for unsupported configurations and single-ubatch requests.
 
-Each layer processes all ubatches before the next layer starts. This can improve expert locality but requires a host buffer of `4 * batch_tokens * embedding_width` bytes and a synchronization and transfer per intermediate layer and ubatch. Check for `layer-major prefill` in the log and compare prompt throughput with the variable unset.
+Each layer processes all ubatches before the next layer starts. The default layer-major path uses a host buffer of `4 * batch_tokens * embedding_width` bytes and a synchronization and transfer per intermediate layer and ubatch. Check for `layer-major prefill` in the log and compare prompt throughput with the variable unset.
 
 `--moe-cache-host-mib` adds an LRU tier in pinned host memory between the cache and the model files, for models that do not fit in RAM. Use it with `--moe-cache-mib` or `--moe-cache-fit`. It is allocated in chunks of up to 512 MiB, in pageable memory when pinning fails, and cut to the chunks that could be allocated. A miss of the cache that the tier holds is uploaded from it without a read of the model files. A miss of both is read from the mmap'd experts into a slot of the tier, and uploaded from there. The tier takes its RAM from the page cache: direct I/O (see below) is used when the experts do not fit in the RAM that the tier leaves. Layers whose experts are already in pinned memory (`-lm none`, `-lm mlock`, `-lm dio`) or all fit in the cache do not use the tier. Large batches (prompt processing) use the tier too: an expert that the tier has is uploaded from it, an expert that is read from the model files gets an unused slot of the tier, or else the slot of an expert that the cache also has. Large batches replace no other expert. The CPU share reads the mmap'd experts.
 
@@ -83,10 +83,39 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size and the RAM that the host tier leaves, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |
+| `LLAMA_MOE_ADAPTIVE` | off | Set to 1 to favor layers with a higher recent hit rate when choosing a victim on the host. |
+| `LLAMA_MOE_PREFETCH` | off | Set to 1-64 to request up to that many experts from the next layer's previous single-token routing decision. |
+| `LLAMA_MOE_RESERVE_MIB` | off | Target available system memory in MiB by resizing the host tier within its configured budget. |
+| `LLAMA_MOE_IO_DEPTH` | unset | Set to 1-32 to order direct reads by file and offset and limit the number of in-flight reads. |
+| `LLAMA_MOE_METAL_DIRECT` | off | Set to 1 to let Metal read a bounded subset of mapped expert tensors directly for batches that bypass the cache. |
+| `LLAMA_MOE_PREFILL_DEVICE` | off | Set to 1 with layer-major prefill to keep intermediate rows on one GPU and enqueue copies on its backend. |
+| `LLAMA_MOE_KV_PACK` | off | Set to 1 with token selection to pack retained KV rows before the second layer. |
+
+### Host cache policy
+
+Adaptive eviction and speculative prefetch both select host-side lookup. Test them independently against the default. The moving hit rate weights the eviction score by up to a factor of four. Prefetch issues page hints for mapped experts missing from both tiers. It skips direct I/O and never changes the router's expert IDs. On a model that repacks expert weights, use `--no-repack -lm mmap` to keep them mapped. Setting `LLAMA_MOE_CACHE_DIRECT_IO=0` can cause heavy paging on models larger than RAM.
+
+With a positive reserve and `--moe-cache-host-mib`, the host checks memory every 16 decode calls. It releases one chunk below the target and can restore a chunk when at least 128 MiB beyond its size is available above the target. Resizing invalidates the affected host group's entries. GPU banks retain their initial capacity.
 
 ### Metal shared buffers
 
-Metal can execute cache assignment, row fills, bookkeeping and CPU share callbacks on the host with shared buffers. The backend waits for preceding GPU work before accessing these buffers. This path does not use GPU kernels for cache management. Private buffers are unsupported.
+Metal runs assignment, fill and bookkeeping kernels on shared buffers. The kernels wrap the source of a fill without staging it, then copy only requested rows into the bank. Assignment with a CPU share or more than 1024 experts, unsupported fills and CPU callbacks still require host synchronization. Large source working sets and direct I/O use the host lookup path.
+
+Direct Metal reads bypass the bank for uncached batches. Extra mappings are capped at 1 GiB in total and each tensor must fit within one eighth of current free device memory. They may increase page faults and slow down prompt processing. Look for `mapped ... expert tensors for direct Metal reads` at startup.
+
+### Device prefill and KV packing
+
+The device prefill buffer uses one reusable tensor per ubatch. It falls back to host storage for mixed devices, token selection, insufficient free memory or allocation failure. Check the log for `device prefill buffer`.
+
+KV packing moves the first layer's retained rows into a contiguous prefix and rewrites subsequent layers' slot indices. It preserves absolute token positions. Transposed V caches and shared or nonmonotonic layouts skip packing. This reduces the occupied range, with attention lengths rounded to 256 slots. The allocated buffer size stays fixed.
+
+### GGUF layout for SSD reads
+
+Use the existing metadata copier to write dense tensors first and group expert weight tensors by numeric layer within one GGUF file. The operation preserves tensor bytes and expert IDs. It needs disk space for another copy and does not interleave individual experts across tensors.
+
+```sh
+python gguf-py/gguf/scripts/gguf_new_metadata.py input.gguf output.gguf --moe-layout
+```
 
 ### Experimental token selection
 
@@ -95,3 +124,26 @@ Set both `LLAMA_MOE_LAYER_MAJOR=1` and `LLAMA_MOE_TSP_KEEP=50` to target 50% ret
 After layer 0, the last eight queries of each ubatch score earlier keys in that ubatch. The score sums softmax probabilities across queries and heads. The first token and the last eight tokens of each ubatch always remain, so actual retention can exceed the target. Later layers process the retained rows at their original positions. Removed KV slots are freed in every layer, including layer 0. The reserved KV buffer does not shrink.
 
 This changes model outputs. Avoid prefix reuse and prompt editing with this option. Check quality and throughput on your workload before relying on it.
+
+## Follow-up work
+
+These items are open. The current options are experimental.
+
+1. Measure Metal kernel time and overlap expert reads with compute. Compare prompt and decode throughput separately against the host path.
+2. Replace the fixed 1 GiB direct mapping cap with a measured working set budget. Stress test under memory pressure and verify fallback before increasing the cap.
+3. Track useful prefetches, wasted reads and latency. Disable predictions when they hurt throughput. Short M2 Pro tests showed a decode slowdown with prefetch enabled.
+4. Validate device prefill on real supported weights. Check final logits against ordinary prefill with token selection off and measure synchronization stalls.
+5. Tune adaptive eviction on changing workloads. Compare per-layer hit rates and end-to-end latency at equal cache sizes.
+6. Extend host resizing to device banks. Account for KV and compute buffers, drain outstanding work before replacing banks, and test both shrink and recovery.
+7. Add layer-major support for hybrid Qwen models, including qwen4exp. Preserve recurrent state and verify multi-batch decoding and prompt reuse before enabling it.
+8. Reclaim unused KV allocation after packing. Check peak memory, subsequent context growth, and prefix reuse. Measure quality separately with token selection enabled.
+9. Evaluate expert-level SSD layouts across gate, up and down projections. Preserve GGUF compatibility or use a separate index. Compare read amplification and verify tensor bytes.
+
+Run CUDA correctness and performance tests on an NVIDIA GPU with limited VRAM. Compare the same model and cache sizes with CPU and Metal where possible.
+
+## Known limitations
+
+- Apple Silicon shares physical memory between CPU and GPU. Mapping weights cannot eliminate page faults when the active working set exceeds available memory. Mapping the full expert set exhausted Metal memory in a 32 GiB M2 Pro test.
+- Removing prompt tokens changes the attention context. Token selection cannot guarantee identical output. Leave it disabled when exact retention is required. Packing alone does not shrink the allocated KV buffer.
+- Metal tests cannot establish CUDA correctness, PCIe transfer cost or behavior under a discrete GPU memory limit. CUDA validation needs separate hardware.
+- The optional PTQ1 CLI round-trip tests in gguf-py currently report three shape mismatches on the local build, also reproduced with the original test file. Investigate dimension preservation separately from the MoE layout test.

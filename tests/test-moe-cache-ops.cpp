@@ -409,6 +409,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 
     // false if the device cannot read the memory
     set_host(filled, host_data);
+    filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = n_src;
     if (!supported(backend, gf)) {
         return TEST_NOT_SUPPORTED;
     }
@@ -600,6 +601,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
     // false if the device cannot read the memory
     for (round & rd : rounds) {
         for (int b = 0; b < n_banks; b++) {
+            rd.fills[b]->op_params[GGML_INTERNAL_OP_PARAMS + 3] = n_expert;
             set_host(rd.fills[b], host_data + host_row(rd.ic, b, rd.il, 0));
         }
     }
@@ -1249,12 +1251,31 @@ static test_case borrow_case(size_t host_size = 0) {
     } };
 }
 
-static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err) {
-    gguf_context_ptr meta = borrow_model_meta();
+static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err, const std::string & arch = "deepseek2") {
+    const bool mla = arch == "deepseek2";
+    gguf_context_ptr meta = mla ? borrow_model_meta() : gguf_context_ptr(gguf_init_empty());
+    if (!mla) {
+        gguf_set_val_str(meta.get(), "general.architecture", arch.c_str());
+        gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+        auto set = [&](const std::string & name, uint32_t value) {
+            gguf_set_val_u32(meta.get(), (arch + "." + name).c_str(), value);
+        };
+        set("vocab_size", 128);
+        set("context_length", 256);
+        set("embedding_length", 128);
+        set("feed_forward_length", 192);
+        set("block_count", 3);
+        set("attention.head_count", 2);
+        set("attention.head_count_kv", 1);
+        set("expert_feed_forward_length", 192);
+        set("expert_count", 8);
+        set("expert_used_count", 2);
+        gguf_set_val_f32(meta.get(), (arch + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    }
     ggml_backend_dev_t cpu[] = { nullptr };
     llama_model_params mp = llama_model_default_params();
     mp.devices  = cpu;
-    mp.load_mtp = true;
+    mp.load_mtp = mla;
     llama_model_ptr model_cpu(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
 
     ggml_backend_dev_t devs[] = { dev, nullptr };
@@ -1328,13 +1349,13 @@ static test_result test_profile_warmup(ggml_backend_dev_t dev, std::string & err
     uint32_t ver = 0, nl = 0, ne = 0;
     const bool ok_hdr = fread(magic, 1, 4, f) == 4 && memcmp(magic, "MCEP", 4) == 0 &&
         fread(&ver, sizeof(ver), 1, f) == 1 && ver == 1 &&
-        fread(&nl, sizeof(nl), 1, f) == 1 && nl == 6 &&
-        fread(&ne, sizeof(ne), 1, f) == 1 && ne == 64;
+        fread(&nl, sizeof(nl), 1, f) == 1 && nl == (mla ? 6u : 3u) &&
+        fread(&ne, sizeof(ne), 1, f) == 1 && ne == (mla ? 64u : 8u);
     std::vector<float> heat((size_t) nl * ne);
     const bool ok_data = ok_hdr && fread(heat.data(), sizeof(float), heat.size(), f) == heat.size();
     fclose(f);
     if (!ok_data || std::none_of(heat.begin(), heat.end(), [](float v) { return v > 0.0f; }) ||
-            heat[1*64 + 0] != 0.0f || heat[4*64 + 63] <= 0.0f) {
+            (mla && (heat[1*64 + 0] != 0.0f || heat[4*64 + 63] <= 0.0f))) {
         std::remove(prof_path.c_str());
         err = "invalid or empty saved profile";
         return TEST_FAIL;
@@ -1462,6 +1483,11 @@ int main(void) {
         auto tests = ops;
         const auto type = ggml_backend_dev_type(dev);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            for (const std::string arch : { "qwen3moe", "llama" }) {
+                tests.push_back({ "prefill " + arch, [arch](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+                    return test_profile_warmup(dev, err, arch);
+                } });
+            }
             tests.push_back({ "profile warmup", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
                 return test_profile_warmup(dev, err);
             } });

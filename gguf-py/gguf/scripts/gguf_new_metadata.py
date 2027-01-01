@@ -116,6 +116,7 @@ def main() -> None:
     parser.add_argument("--remove-metadata",      action="append",     type=str,  help="Remove metadata (by key name) from output model", metavar='general.url')
     parser.add_argument("--special-token",        action="append",     type=str,  help="Special token by value", nargs=2, metavar=(' | '.join(token_names.keys()), '"<token>"'))
     parser.add_argument("--special-token-by-id",  action="append",     type=str,  help="Special token by id", nargs=2, metavar=(' | '.join(token_names.keys()), '0'))
+    parser.add_argument("--moe-layout", action="store_true", help="Place dense tensors first and group expert weight tensors by layer")
     parser.add_argument("--force",                action="store_true",            help="Bypass warnings without confirmation")
     parser.add_argument("--verbose",              action="store_true",            help="Increase output verbosity")
     args = parser.parse_args(None if len(sys.argv) > 2 else ["--help"])
@@ -166,6 +167,16 @@ def main() -> None:
 
     logger.info(f'* Loading: {args.input}')
     reader = gguf.GGUFReader(args.input, 'r')
+
+    if args.moe_layout:
+        def expert_order(tensor: gguf.ReaderTensor) -> int:
+            parts = tensor.name.split(".")
+            if len(parts) == 4 and parts[0] == "blk" and parts[1].isdecimal() and parts[2].endswith("_exps") and parts[3] == "weight":
+                return int(parts[1])
+            return -1
+
+        # Keep expert IDs and tensor contents unchanged. Both writer passes use this order.
+        reader.tensors.sort(key=expert_order)
 
     arch = get_field_data(reader, gguf.Keys.General.ARCHITECTURE)
 

@@ -3313,6 +3313,70 @@ llama_kv_cache_context::llama_kv_cache_context(
 
 llama_kv_cache_context::~llama_kv_cache_context() = default;
 
+void llama_kv_cache::pack_prefill(slot_info_vec_t & slots, llama_seq_id seq) {
+    const char * pack = getenv("LLAMA_MOE_KV_PACK");
+    if (!pack || atoi(pack) != 1 || n_stream != 1 || other || layers.empty() || layers.front().il != 0) {
+        return;
+    }
+    const auto & layer = layers.front();
+    if ((v_trans && layer.v) || !layer.k) {
+        return;
+    }
+
+    auto & cells = v_cells[0];
+    std::vector<uint32_t> rows;
+    for (const auto & s : slots) {
+        rows.insert(rows.end(), s.idxs[0].begin(), s.idxs[0].end());
+    }
+    if (rows.size() != cells.get_used() || !std::is_sorted(rows.begin(), rows.end()) ||
+            rows.size() == cells.used_max_p1()) {
+        return;
+    }
+
+    // Only layer 0 has written its KV rows. Later layers use the new indices directly.
+    const size_t count = cells.used_max_p1();
+    for (auto * t : { layer.k, layer.v }) {
+        if (!t) {
+            continue;
+        }
+        const size_t stride = t->nb[1];
+        const size_t block = std::max<size_t>(1, (4*1024*1024)/stride);
+        std::vector<uint8_t> buf(std::min(block, count)*stride);
+        size_t dst = 0;
+        for (size_t start = 0; start < count; start += block) {
+            const size_t n = std::min(block, count - start);
+            ggml_backend_tensor_get(t, buf.data(), start*stride, n*stride);
+            size_t kept = 0;
+            while (dst + kept < rows.size() && rows[dst + kept] < start + n) {
+                const size_t from = rows[dst + kept] - start;
+                if (from != kept) {
+                    memcpy(buf.data() + kept*stride, buf.data() + from*stride, stride);
+                }
+                ++kept;
+            }
+            if (kept) {
+                ggml_backend_tensor_set(t, buf.data(), dst*stride, kept*stride);
+                dst += kept;
+            }
+        }
+    }
+    uint32_t dst = 0;
+    for (auto & s : slots) {
+        for (auto & idx : s.idxs[0]) {
+            if (idx != dst) {
+                const llama_pos pos = cells.pos_get(idx);
+                cells.seq_rm(idx, seq);
+                cells.pos_set(dst, pos);
+                cells.seq_add(dst, seq);
+                idx = dst;
+            }
+            ++dst;
+        }
+    }
+    v_heads[0] = dst;
+    LLAMA_LOG_INFO("%s: packed %zu KV rows into %u slots\n", __func__, count, dst);
+}
+
 void llama_kv_cache::drop_prefill_cell(llama_seq_id seq, uint32_t idx) {
     const uint32_t stream = get_stream(seq);
     if (v_cells[stream].seq_rm(idx, seq)) {
@@ -3363,12 +3427,14 @@ size_t llama_kv_cache_context::select_tokens(const std::vector<float> & scores, 
         }
         slots.resize(n);
         u.n_tokens = n;
+        u.data->batch_idxs.resize(n);
         if (u.equal_seqs()) {
             u.n_seq_tokens = n;
         } else {
             u.n_seqs = n;
         }
     }
+    kv->pack_prefill(sinfos, ubatches.front().seq_id[0][0]);
     hidden.resize(dst*width);
     return dst;
 }

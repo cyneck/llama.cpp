@@ -460,23 +460,6 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     const int end = ubatch.prefill_layer < 0 ? n_layer : first + 1;
     ggml_tensor * inp_out_ids = end == n_layer ? build_inp_out_ids() : nullptr;
 
-    auto score_tokens = [&](ggml_tensor * q, ggml_tensor * k) {
-        if (!ubatch.score_tokens) {
-            return;
-        }
-        // All keys before the observation window are visible to every query in it.
-        const int window = llama_ubatch::tsp_window;
-        const int prefix = n_tokens - window;
-        q = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], window, q->nb[1], q->nb[2], prefix*q->nb[2]);
-        k = ggml_view_3d(ctx0, k, k->ne[0], k->ne[1], prefix, k->nb[1], k->nb[2], 0);
-        auto * scores = ggml_mul_mat(ctx0, ggml_permute(ctx0, k, 0, 2, 1, 3), ggml_permute(ctx0, q, 0, 2, 1, 3));
-        scores = ggml_soft_max(ctx0, ggml_scale(ctx0, scores, kq_scale));
-        scores = ggml_reshape_2d(ctx0, scores, prefix, window*q->ne[1]);
-        res->t_scores = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, scores)));
-        ggml_set_output(res->t_scores);
-        ggml_build_forward_expand(gf, res->t_scores);
-    };
-
     for (int il = first; il < end; ++il) {
         ggml_tensor * inpSA = inpL;
 
@@ -501,7 +484,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
             cb(Qcur, "q_pe", il);
             cb(Kcur, "k_pe", il);
 
-            score_tokens(Qcur, Kcur);
+            build_token_scores(Qcur, Kcur, kq_scale);
             cur = build_attn(inp_attn_kv,
                         model.layers[il].wo, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
@@ -600,7 +583,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                 }
 
                 // note: MLA with the absorption optimization converts into MQA (ie: GQA with 1 group)
-                score_tokens(Qcur, Kcur);
+                build_token_scores(Qcur, Kcur, kq_scale);
                 cur = build_attn(inp_attn_k,
                         model.layers[il].wo, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, model.layers[il].wv_b, kq_scale, il);
@@ -641,7 +624,7 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
                 }
 
                 // note: MLA without the absorption optimization converts into MHA (ie: GQA with full n_head groups)
-                score_tokens(Qcur, Kcur);
+                build_token_scores(Qcur, Kcur, kq_scale);
                 cur = build_attn(inp_attn_kv,
                             model.layers[il].wo, NULL,
                             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);

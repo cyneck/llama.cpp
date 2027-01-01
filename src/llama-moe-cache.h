@@ -66,6 +66,7 @@ public:
 
     // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
+    ggml_tensor * direct_weight(ggml_context * ctx, ggml_tensor * w, int32_t il) const;
     ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
 
     // the experts of w in the caches of all devices
@@ -108,6 +109,7 @@ public:
     // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
     // LLAMA_MOE_CACHE_WARMUP=0 disables it
     void warmup();
+    void rebalance();
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
     // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them

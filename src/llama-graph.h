@@ -949,6 +949,7 @@ struct llm_graph_params {
         bool can_reuse_ubatch =
             ubatch.prefill_layer == other.ubatch.prefill_layer &&
             ubatch.score_tokens == other.ubatch.score_tokens &&
+            ubatch.prefill_backend == other.ubatch.prefill_backend &&
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
             ubatch.n_tokens     == other.ubatch.n_tokens &&
             ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
@@ -1386,6 +1387,8 @@ struct llm_graph_context {
     //
 
     // tok_scale: applied to token rows only
+    void build_token_scores(ggml_tensor * q, ggml_tensor * k, float kq_scale) const;
+
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
 
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
