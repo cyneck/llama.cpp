@@ -326,13 +326,13 @@ static void set_tensor(ggml_tensor * t, const std::vector<T> & data) {
 
 // false and the first difference in err if the tensor is not the reference
 template <typename T>
-static bool check(std::string & err, const std::string & what, const ggml_tensor * t, const std::vector<T> & ref) {
+static bool check(std::string & err, const std::string & what, const ggml_tensor * t, const std::vector<T> & ref, bool numeric = false) {
     GGML_ASSERT(ref.size()*sizeof(T) == ggml_nbytes(t));
     std::vector<T> data(ref.size());
     ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
     for (size_t i = 0; i < ref.size(); i++) {
-        if (memcmp(&data[i], &ref[i], sizeof(T)) != 0) {
-            err = what + ": element " + std::to_string(i) + " of " + std::to_string(ref.size()) + " differs";
+        if (numeric ? data[i] != ref[i] : memcmp(&data[i], &ref[i], sizeof(T)) != 0) {
+            err = what + ": element " + std::to_string(i) + " of " + std::to_string(ref.size()) + " got " + std::to_string(data[i]) + " expected " + std::to_string(ref[i]);
             return false;
         }
     }
@@ -453,7 +453,8 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
         GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
         const std::string at = "run " + std::to_string(run) + ": ";
         ok = ok && check(err, at + "rows of the tensor", dst, ref);
-        ok = ok && check(err, at + "rows that were read", out, ref_out);
+        // Dequantization can change the sign of zero. The stored rows must still match byte for byte.
+        ok = ok && check(err, at + "rows that were read", out, ref_out, true);
         ok = ok && check(err, at + "list", fills, list);
     }
 

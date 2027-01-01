@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-device.h"
+#include "ggml-metal-cache.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
@@ -624,7 +625,50 @@ static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml
 static enum ggml_status ggml_backend_metal_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
-    return ggml_metal_graph_compute(ctx, cgraph);
+    auto run = [&](int begin, int end) {
+        auto part = *cgraph;
+        part.nodes += begin;
+        part.n_nodes = end - begin;
+        part.uid = 0;
+        const auto status = ggml_metal_graph_compute(ctx, &part);
+        ggml_metal_synchronize(ctx);
+        return status;
+    };
+    int start = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        auto * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_CUSTOM) {
+            continue;
+        }
+        if (!metal_cache_supports(node)) {
+            return GGML_STATUS_FAILED;
+        }
+        if (start < i) {
+            const auto status = run(start, i);
+            if (status != GGML_STATUS_SUCCESS) {
+                return status;
+            }
+        } else if (start == 0) {
+            ggml_metal_synchronize(ctx);
+        }
+        auto shared = [](const ggml_tensor * t) {
+            return t->buffer && (t->buffer->iface.get_base == ggml_backend_metal_buffer_shared_get_base || ggml_backend_buffer_is_host(t->buffer));
+        };
+        if (!shared(node)) {
+            return GGML_STATUS_FAILED;
+        }
+        for (auto * src : node->src) {
+            if (src && !shared(src)) {
+                return GGML_STATUS_FAILED;
+            }
+        }
+        metal_cache_compute(node);
+        start = i + 1;
+    }
+    if (!start) {
+        return ggml_metal_graph_compute(ctx, cgraph);
+    }
+    return run(start, cgraph->n_nodes);
 }
 
 static void ggml_backend_metal_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -828,6 +872,9 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
 static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
+    if (op->op == GGML_OP_CUSTOM) {
+        return ggml_metal_device_get_props(ctx_dev)->use_shared_buffers && metal_cache_supports(op);
+    }
     return ggml_metal_device_supports_op(ctx_dev, op);
 }
 

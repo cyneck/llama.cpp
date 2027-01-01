@@ -83,3 +83,7 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size and the RAM that the host tier leaves, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |
+
+### Metal shared buffers
+
+Metal can execute cache assignment, row fills, bookkeeping and CPU share callbacks on the host with shared buffers. The backend waits for preceding GPU work before accessing these buffers. This path does not use GPU kernels for cache management. Private buffers are unsupported.
